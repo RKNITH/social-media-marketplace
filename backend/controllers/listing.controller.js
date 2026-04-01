@@ -1,0 +1,492 @@
+
+import imagekit from "../configs/imageKit.js";
+import prisma from "../configs/prisma.js";
+import fs from 'fs';
+
+//  controller for adding listing to database
+export const addListing = async (req, res) => {
+    try {
+        const { userId } = await req.auth();
+        if (!userId) {
+            return res.status(401).json({ message: "Unauthorized - userId missing" });
+        }
+
+        if (req.plan !== 'premium') {
+            const listingCount = await prisma.listing.count({
+                where: { ownerId: userId }
+            })
+
+            if (listingCount >= 5) {
+                return res.status(403).json({ message: "Upgrade to premium plan to add more listings" });
+            }
+        }
+        const accountDetails = JSON.parse(req.body.accountDetails);
+
+        accountDetails.followers_count = parseFloat(accountDetails.followers_count);
+        accountDetails.engagement_rate = parseFloat(accountDetails.engagement_rate);
+        accountDetails.monthly_views = parseFloat(accountDetails.monthly_views);
+        accountDetails.price = parseFloat(accountDetails.price);
+
+        accountDetails.platform = accountDetails.platform.toLowerCase();
+        accountDetails.niche = accountDetails.niche.toLowerCase();
+
+        accountDetails.username.startsWith("@") ? accountDetails.username = accountDetails.username.slice(1) : accountDetails.username;
+
+        const uploadImages = req.files.map(async (file) => {
+            const response = await imagekit.files.upload({
+                file: fs.createReadStream(file.path),
+                folder: 'social-lora',
+                fileName: `${Date.now()}.png`,
+                transformation: { pre: "w-1280,h-auto" }
+            });
+            return response.url
+        })
+
+        //  wait for all uploads to complete
+        const images = await Promise.all(uploadImages)
+
+        const listing = await prisma.listing.create({
+            data: {
+                ownerId: userId,
+                images,
+                ...accountDetails
+            }
+        })
+        return res.status(201).json({ message: "Listing created successfully", listing })
+
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ message: error.message });
+    }
+}
+
+
+
+
+
+//  controller for getting all public listings
+export const getAllPublicListing = async (req, res) => {
+    try {
+        const listings = await prisma.listing.findMany({
+            where: { status: "active" },
+            include: { owner: true },
+            orderBy: { createdAt: "desc" }
+        })
+        if (!listings || listings.length === 0) {
+            return res.status(404).json({ listings: [] })
+        }
+        return res.status(200).json({ listings });
+
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ message: error.message });
+    }
+}
+
+
+
+
+//  controller for getting all user listing
+export const getAllUserListing = async (req, res) => {
+    try {
+        const { userId } = await req.auth();
+        const listings = await prisma.listing.findMany({
+            where: { ownerId: userId, status: { not: "deleted" } },
+            orderBy: { createdAt: "desc" }
+        })
+        const user = await prisma.user.findUnique({
+            where: { id: userId },
+        })
+
+        const balance = {
+            earned: user.earned,
+            withdrawn: user.withdrawn,
+            available: user.earned - user.withdrawn
+        }
+        if (!listings || listings.length === 0) {
+            return res.status(404).json({ listings: [], balance })
+        }
+
+        return res.status(200).json({ listings, balance });
+
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ message: error.message });
+    }
+}
+
+
+
+//  controller for updating lisitng in database
+export const updateListing = async (req, res) => {
+    try {
+        const { userId } = await req.auth();
+        const accountDetails = JSON.parse(req.body.accountDetails);
+
+        if (req.files.length + accountDetails.images.length > 5) {
+            return res.status(400).json({ message: "You can upload maximum 5 images per listing" })
+        }
+
+        accountDetails.followers_count = parseFloat(accountDetails.followers_count);
+        accountDetails.engagement_rate = parseFloat(accountDetails.engagement_rate);
+        accountDetails.monthly_views = parseFloat(accountDetails.monthly_views);
+        accountDetails.price = parseFloat(accountDetails.price);
+
+        accountDetails.platform = accountDetails.platform.toLowerCase();
+        accountDetails.niche = accountDetails.niche.toLowerCase();
+
+        accountDetails.username.startsWith("@") ? accountDetails.username = accountDetails.username.slice(1) : accountDetails.username;
+
+
+        const listing = await prisma.listing.update({
+            where: { id: accountDetails.id, ownerId: userId },
+            data: accountDetails
+        })
+        if (!listing) {
+            return res.status(404).json({ message: "Listing not found" })
+        }
+
+        if (listing.status === 'sold') {
+            return res.status(400).json({ message: "Sold listing cannot be updated" })
+        }
+
+        if (req.files.length > 0) {
+            const uploadImages = req.files.map(async (file) => {
+                const response = await imagekit.files.upload({
+                    file: fs.createReadStream(file.path),
+                    folder: 'social-lora',
+                    fileName: `${Date.now()}.png`,
+                    transformation: { pre: "w-1280,h-auto" }
+                });
+                return response.url
+            })
+            //  wait for all uploads to complete
+            const images = await Promise.all(uploadImages)
+
+            const listing = await prisma.listing.update({
+                where: { id: accountDetails.id, ownerId: userId },
+                data: {
+                    ownerId: userId,
+                    ...accountDetails,
+                    images: [...accountDetails.images, ...images]
+                }
+            })
+
+            return res.status(200).json({ message: 'Account updated successfully', listing });
+        }
+
+        return res.status(200).json({ message: 'Account updated successfully', listing });
+
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ message: error.message });
+    }
+}
+
+
+
+
+
+//  controller for toggle status
+export const toggleStatus = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { userId } = await req.auth();
+
+        const listing = await prisma.listing.findUnique({
+            where: { id, ownerId: userId }
+        })
+        if (!listing) {
+            return res.status(404).json({ message: "Listing not found" })
+        }
+
+        if (listing.status === 'active' || listing.status === 'inactive') {
+            await prisma.listing.update({
+                where: { id, ownerId: userId },
+                data: { status: listing.status === 'active' ? 'inactive' : 'active' }
+            })
+        } else if (listing.status === "ban") {
+            return res.status(400).json({ message: "Banned listing cannot be activated" })
+        }
+        else if (listing.status === "sold") {
+            return res.status(400).json({ message: "Sold listing cannot be activated" })
+        }
+
+        return res.status(200).json({ message: "Listing status updated successfully" });
+
+
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ message: error.message });
+    }
+}
+
+
+
+//  controller for toggle status
+export const deleteUserListing = async (req, res) => {
+    try {
+        const { listingId } = req.params;
+        const { userId } = await req.auth();
+
+        const listing = await prisma.listing.findFirst({
+            where: { id: listingId, ownerId: userId },
+            include: { owner: true }
+        })
+
+        if (!listing) {
+            return res.status(404).json({ message: "Listing not found" })
+        }
+
+        if (listing.status === "sold") {
+            return res.status(400).json({ message: "Sold listing cannot be deleted" })
+        }
+
+        // if password has been changed send the new password to the owner
+        if (listing.isCredentialChanged) {
+            //  send email to owner
+        }
+        await prisma.listing.update({
+            where: { id: listingId, ownerId: userId },
+            data: { status: "deleted" }
+        })
+        return res.status(200).json({ message: "Listing deleted successfully" });
+
+
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ message: error.message });
+    }
+}
+
+
+
+//  controller for add credentials
+export const addCredential = async (req, res) => {
+    try {
+        const { listingId, credential } = req.body;
+        const { userId } = await req.auth();
+
+        if (credential.length === 0 || !listingId) {
+            return res.status(400).json({ message: "Missing credential or listingId" });
+        }
+
+        const listing = await prisma.listing.findFirst({
+            where: { id: listingId, ownerId: userId }
+        })
+        if (!listing) {
+            return res.status(404).json({ message: "Listing not found or you are not the owner" })
+        }
+
+        await prisma.credential.create({
+            data: {
+                listingId,
+                originalCredential: credential,
+            }
+        })
+
+        await prisma.listing.update({
+            where: { id: listingId },
+            data: { isCredentialSubmitted: true }
+        })
+
+        return res.status(201).json({ message: "Credential added successfully" });
+
+
+
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ message: error.message });
+    }
+}
+
+
+
+
+
+
+//  controller for mark featured
+export const markFeatured = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { userId } = await req.auth();
+
+        if (req.plan !== 'premium') {
+            return res.status(403).json({ message: "Only premium users can mark listing as featured" })
+        }
+
+        //  unset all other featured listings
+        await prisma.listing.updateMany({
+            where: { ownerId: userId },
+            data: { featured: false }
+        })
+
+        //  mark the listing as featured
+        await prisma.listing.update({
+            where: { id },
+            data: { featured: true }
+        })
+
+        return res.status(200).json({ message: "Listing marked as featured successfully" });
+
+
+
+
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ message: error.message });
+    }
+}
+
+
+
+
+
+//  controller for get all user orders
+export const getAllUsersOrders = async (req, res) => {
+    try {
+        const { userId } = await req.auth();
+
+        let orders = await prisma.transaction.findMany({
+            where: { userId, isPaid: true },
+            include: { listing: true },
+            orderBy: { createdAt: "desc" }
+        })
+        if (orders.length === 0 || !orders) {
+            return res.status(404).json({ orders: [] });
+        }
+
+        //  attach credential to each order
+        const credentials = await prisma.credential.findMany({
+            where: { listingId: { in: orders.map(order => order.listingId) } }
+        })
+
+        const ordersWithCredentials = orders.map(order => {
+            const credential = credentials.find(cred => cred.listingId === order.listingId);
+            return { ...order, credential }
+        })
+
+        return res.status(200).json({ orders: ordersWithCredentials });
+
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ message: error.message });
+
+    }
+}
+
+
+
+
+
+
+
+
+//  controller for withdraw amount
+export const withdrawAmount = async (req, res) => {
+    try {
+        const { userId } = await req.auth();
+        const { amount, account } = req.body;
+        const user = await prisma.user.findUnique({
+            where: { id: userId }
+        })
+
+        const balance = user.earned - user.withdrawn;
+
+        if (amount > balance) {
+            return res.status(400).json({ message: "Insufficient balance" })
+        }
+
+        const withdrawal = await prisma.withdrawal.create({
+            data: {
+                userId,
+                amount,
+                account
+            }
+        })
+
+        await prisma.user.update({
+            where: { id: userId },
+            data: { withdrawn: { increment: amount } }
+        })
+
+        return res.status(201).json({ message: "Withdrawal request submitted successfully", withdrawal });
+
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ message: error.message });
+
+    }
+}
+
+
+
+
+
+
+//  controller for purchase account
+export const purchaseAccount = async (req, res) => {
+    try {
+        const { userId } = await req.auth();
+        const { listingId } = req.params;
+
+        const listing = await prisma.listing.findUnique({
+            where: { id: listingId }
+        })
+
+        if (!listing) {
+            return res.status(404).json({ message: "Listing not found" })
+        }
+
+        if (listing.status !== 'active') {
+            return res.status(400).json({ message: "Listing is not available for purchase" })
+        }
+
+        if (listing.ownerId === userId) {
+            return res.status(400).json({ message: "You cannot purchase your own listing" })
+        }
+
+        if (!listing.isCredentialChanged) {
+            return res.status(400).json({ message: "Credentials have not been changed yet, purchase not available" })
+        }
+
+        // Check if already purchased
+        const existingTransaction = await prisma.transaction.findFirst({
+            where: { listingId, userId, isPaid: true }
+        })
+
+        if (existingTransaction) {
+            return res.status(400).json({ message: "You have already purchased this listing" })
+        }
+
+        // Create transaction and mark listing as sold
+        const transaction = await prisma.transaction.create({
+            data: {
+                listingId,
+                ownerId: listing.ownerId,
+                userId,
+                amount: listing.price,
+                isPaid: true,
+            }
+        })
+
+        // Update listing status to sold
+        await prisma.listing.update({
+            where: { id: listingId },
+            data: { status: "sold" }
+        })
+
+        // Credit the seller
+        await prisma.user.update({
+            where: { id: listing.ownerId },
+            data: { earned: { increment: listing.price } }
+        })
+
+        return res.status(201).json({ message: "Account purchased successfully", transaction })
+
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({ message: error.message });
+
+    }
+}
